@@ -33,7 +33,7 @@ def run() -> None:
             duration = end_time - start_time
             utils.info(f"Done in {int(duration)} seconds")
 
-            if config.open:
+            if config.open and engine.files:
                 utils.open_videos(engine.files)
             else:
                 if config.amount == 1:
@@ -57,6 +57,7 @@ def singleton() -> None:
 
         if last_error == 183:
             print(f"An instance of {app_name} is already running.")
+            trigger_raise()
             sys.exit(1)
 
         LOCKS.append(mutex)
@@ -65,7 +66,7 @@ def singleton() -> None:
         import tempfile
 
         lock_path = os.path.join(tempfile.gettempdir(), f"{app_name}.lock")
-        lock_file = open(lock_path, "w")
+        lock_file = open(lock_path, "a+")
 
         try:
             fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -101,14 +102,15 @@ def trigger_raise() -> None:
 
 
 def main() -> None:
+    if not config.gui and not config.urls:
+        config.show_help()
+        sys.exit(1)
+
     if not config.multiple:
         singleton()
 
     if config.gui:
         gui.main()
-    elif not config.urls:
-        config.show_help()
-        sys.exit(1)
     else:
         utils.set_proc_name(info.name)
         run()

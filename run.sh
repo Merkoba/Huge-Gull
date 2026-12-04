@@ -2,4 +2,4 @@
 root="$(dirname "$(readlink -f "$0")")"
 cd "$root"
 
-venv/bin/python src/main.py "$@"
+exec venv/bin/python -m hugegull.main "$@"

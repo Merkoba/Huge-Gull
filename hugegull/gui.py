@@ -1,12 +1,12 @@
 import os
 import sys
+import json
 import socket
 import hashlib
 import tempfile
 import importlib
 import threading
 import tkinter as tk
-from typing import cast
 from typing import Any, Callable
 from tkinter import simpledialog, filedialog, messagebox, ttk
 
@@ -72,15 +72,8 @@ class ToolTip:
         if self.tip_window is not None or self.text == "":
             return
 
-        text_widget = cast(tk.Text, self.widget)
-        bbox_result = text_widget.bbox("insert")
-
-        if not bbox_result:
-            return
-
-        x, y, _, _ = bbox_result
-        x = x + self.widget.winfo_rootx() + 25
-        y = y + self.widget.winfo_rooty() + 20
+        x = self.widget.winfo_rootx() + 20
+        y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
 
         self.tip_window = tk.Toplevel(self.widget)
         self.tip_window.wm_overrideredirect(True)
@@ -113,6 +106,7 @@ class GUI:
         global ROW
         global INSTANCE
 
+        ROW = 0
         INSTANCE = self
 
         self.entries: dict[str, tk.Entry] = {}
@@ -258,17 +252,17 @@ class GUI:
         self.url_text.bind("<KeyRelease>", self.update_url_count)
         self.url_text.bind("<FocusOut>", self.deselect_all)
 
-        self.update_url_count()
-
         if len(config.urls) > 0:
             self.url_text.insert(tk.END, "\n".join(config.urls))
+
+        self.update_url_count()
 
         self.settings_frame = tk.Frame(root, bg=BG_COLOR)
         self.settings_frame.pack(pady=(30, 10), padx=0, fill=tk.X)
 
         c_col = 0
 
-        self.text_entry("name", self.settings_frame, "Name", "", c_col)
+        self.text_entry("name", self.settings_frame, "Name", config.name, c_col)
         self.text_entry("path", self.settings_frame, "Path", config.path, c_col)
         self.number_entry("fps", self.settings_frame, "FPS", config.fps, c_col)
         self.number_entry("crf", self.settings_frame, "CRF", config.crf, c_col)
@@ -466,12 +460,7 @@ class GUI:
 
     def update_url_count(self, event: Any = None) -> None:
         raw_text = self.url_text.get("1.0", tk.END).strip()
-
-        if raw_text == "":
-            count = 0
-        else:
-            count = len(raw_text.split("\n"))
-
+        count = sum(1 for line in raw_text.splitlines() if line.strip())
         self.url_label.config(text=f"URL List ({count})")
 
     def get_help_text(self, id_: str) -> str:
@@ -671,7 +660,7 @@ class GUI:
         )
 
         btn_plus.pack(side=tk.LEFT)
-        btn_minus.bind("<Button-2>", lambda e: decrement(0.5))
+        btn_minus.bind("<Button-2>", lambda e: decrement(-0.5))
         btn_plus.bind("<Button-2>", lambda e: increment(0.5))
 
         def on_middle_click(event: Any) -> None:
@@ -686,7 +675,7 @@ class GUI:
         entry.insert(0, str(self.format_number(number)))
 
     def format_number(self, num: int | float) -> int | float:
-        rounded_val = round(num, 2)
+        rounded_val = round(float(num), 2)
 
         if rounded_val.is_integer():
             return int(rounded_val)
@@ -867,21 +856,33 @@ class GUI:
         watermark_val = self.entries["watermark"].get().strip()
         audio_val = self.entries["audio"].get().strip()
 
+        try:
+            fps_num = int(float(fps_val))
+            crf_num = int(float(crf_val))
+            duration_num = float(duration_val)
+            clip_duration_num = float(clip_duration_val)
+            clip_diff_num = float(clip_diff_val)
+            fade_num = float(fade_val)
+            amount_num = int(float(amount_val))
+        except ValueError as e:
+            messagebox.showerror("Invalid Configuration", f"Invalid numeric value: {e}")
+            return
+
         toml_lines = [
-            f'path = "{path_val}"',
-            f'name = "{name}"',
-            f'gpu = "{gpu_val}"',
-            f'aspect_ratio = "{aspect_ratio_val}"',
-            f'resolution = "{resolution_val}"',
-            f"fps = {fps_val}",
-            f"crf = {crf_val}",
-            f"duration = {duration_val}",
-            f"clip_duration = {clip_duration_val}",
-            f"clip_diff = {clip_diff_val}",
-            f"fade = {fade_val}",
-            f"amount = {amount_val}",
-            f'watermark = "{watermark_val}"',
-            f'audio = "{audio_val}"',
+            f"path = {json.dumps(path_val)}",
+            f"name = {json.dumps(name)}",
+            f"gpu = {json.dumps(gpu_val)}",
+            f"aspect_ratio = {json.dumps(aspect_ratio_val)}",
+            f"resolution = {json.dumps(resolution_val)}",
+            f"fps = {fps_num}",
+            f"crf = {crf_num}",
+            f"duration = {self.format_number(duration_num)}",
+            f"clip_duration = {self.format_number(clip_duration_num)}",
+            f"clip_diff = {self.format_number(clip_diff_num)}",
+            f"fade = {self.format_number(fade_num)}",
+            f"amount = {amount_num}",
+            f"watermark = {json.dumps(watermark_val)}",
+            f"audio = {json.dumps(audio_val)}",
         ]
 
         if open_val:
@@ -928,10 +929,16 @@ class GUI:
 
             new_argv.append(arg)
 
+        prev_argv = sys.argv.copy()
         sys.argv = new_argv
         sys.argv.extend(["--config", config_path])
-        importlib.reload(config_module)
-        self.update_config()
+
+        try:
+            self.update_config()
+        except Exception as e:
+            sys.argv = prev_argv
+            messagebox.showerror("Error Loading Config", str(e))
+            return
         self.update_entry(self.entries["path"], config.path)
         self.update_entry(self.entries["name"], config.name)
         self.update_entry(self.entries["fps"], config.fps)
@@ -992,20 +999,20 @@ class GUI:
             data.abort = True
             return
 
-        self.is_running = True
-        data.abort = False
-
-        # Reset progress label on each run
-        self.progress_var.set("")
-
         self.clean_urls()
         raw_urls = self.url_text.get("1.0", tk.END).strip()
-        urls = list(map(lambda e: e.strip(), raw_urls.split("\n")))
+        urls = [line.strip() for line in raw_urls.splitlines() if line.strip()]
+
+        if not urls:
+            messagebox.showwarning("No URLs", "Please enter at least one URL or file path.")
+            return
+
+        entered_name = self.entries["name"].get().strip()
 
         props = {
             "urls": urls,
             "path": self.entries["path"].get().strip(),
-            "name": self.entries["name"].get().strip(),
+            "name": entered_name,
             "gpu": self.string_vars["gpu"].get().strip(),
             "aspect_ratio": self.string_vars["aspect_ratio"].get().strip(),
             "resolution": self.string_vars["resolution"].get().strip(),
@@ -1021,7 +1028,17 @@ class GUI:
             "audio": self.entries["audio"].get().strip(),
         }
 
-        config.update(props)
+        try:
+            config.update(props)
+        except ValueError as e:
+            messagebox.showerror("Invalid Configuration", str(e))
+            return
+
+        self.is_running = True
+        data.abort = False
+
+        # Reset progress label on each run
+        self.progress_var.set("")
 
         self.make_button.config(
             state=tk.NORMAL,
@@ -1031,25 +1048,25 @@ class GUI:
             cursor="hand2",
         )
 
+        def on_finish() -> None:
+            self.make_button.config(
+                state=tk.NORMAL,
+                text="Make",
+                bg=ACCENT_COLOR,
+                fg=BG_COLOR,
+                cursor="hand2",
+            )
+
+            config.name = self.entries["name"].get().strip()
+
         def thread_target() -> None:
             try:
                 Run()
             finally:
                 self.is_running = False
-
-                self.root.after(
-                    0,
-                    lambda: self.make_button.config(
-                        state=tk.NORMAL,
-                        text="Make",
-                        bg=ACCENT_COLOR,
-                        fg=BG_COLOR,
-                        cursor="hand2",
-                    ),
-                )
-
+                config.name = entered_name
+                self.root.after(0, on_finish)
                 update_progress("")
-                config.name = self.entries["name"].get()
 
         threading.Thread(target=thread_target, daemon=True).start()
 
@@ -1111,9 +1128,9 @@ class GUI:
             while True:
                 try:
                     conn, _ = server.accept()
-                    data = conn.recv(1024).decode("utf-8")
+                    msg = conn.recv(1024).decode("utf-8")
 
-                    if data == "RAISE":
+                    if msg == "RAISE":
                         # Safely trigger the Tkinter event from the background thread
                         self.root.after(0, self.raise_window)
 
@@ -1125,7 +1142,7 @@ class GUI:
         thread.start()
 
     def start_move(self, event: Any) -> None:
-        if isinstance(event.widget, (tk.Tk, tk.Frame, tk.Label)):
+        if isinstance(event.widget, (tk.Tk, tk.Frame, tk.Label)) and event.widget is not self.url_label:
             self._is_moving = True
             self._start_x = event.x_root
             self._start_y = event.y_root
@@ -1143,7 +1160,7 @@ class GUI:
             self.root.geometry(f"+{x}+{y}")
 
     def exit(self) -> None:
-        sys.exit(0)
+        self.on_closing()
 
 
 if __name__ == "__main__":

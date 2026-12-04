@@ -1,5 +1,3 @@
-import sys
-from pathlib import Path
 from setuptools import setup
 from hugegull.info import info
 
@@ -15,6 +13,8 @@ with open("requirements.txt") as f:
 setup(
     name=info.name,
     version=info.version,
+    description="Grab random sections from video streams and local files and stitch them into highlight videos.",
+    license="GPL-3.0-or-later",
     packages=["hugegull"],
     package_data={"hugegull": ["*.toml", "*.txt", "*.png"]},
     install_requires=requirements,

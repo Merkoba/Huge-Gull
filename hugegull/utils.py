@@ -32,7 +32,7 @@ class Utils:
         path = Path(__file__).parent / "nouns.txt"
 
         with open(path, "r") as f:
-            self.words = [line.strip() for line in f]
+            self.words = [line.strip() for line in f if line.strip()]
 
     def get_random_name(self, n: int = 2, join_str: str = "_") -> str:
         if not self.words:
@@ -54,7 +54,7 @@ class Utils:
         return False
 
     def is_url(self, s: str) -> bool:
-        return s.startswith(("http", "https"))
+        return s.startswith(("http://", "https://"))
 
     def is_site(self, s: str) -> bool:
         domains = [
@@ -95,8 +95,8 @@ class Utils:
 
         try:
             subprocess.run(["notify-send", title, message], check=True)
-        except subprocess.CalledProcessError as e:
-            utils.print(f"Error sending notification: {e}")
+        except (subprocess.CalledProcessError, OSError) as e:
+            self.print(f"Error sending notification: {e}")
 
     def short_path(self, file_path: str) -> str:
         path = Path(file_path).resolve()
@@ -108,7 +108,10 @@ class Utils:
         return str(path)
 
     def open_videos(self, paths: list[str]) -> None:
-        from config import config
+        if not paths:
+            return
+
+        from hugegull.config import config
 
         try:
             command = [config.player]
@@ -122,7 +125,10 @@ class Utils:
 
     def open_dir(self, path: str) -> None:
         if os.path.isdir(path):
-            subprocess.run(["xdg-open", path])
+            try:
+                subprocess.run(["xdg-open", path])
+            except OSError as e:
+                self.error(f"Failed to open directory: {e}")
 
     def set_proc_name(self, name: str) -> None:
         if sys.platform.startswith("linux"):

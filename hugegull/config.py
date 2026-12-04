@@ -16,8 +16,8 @@ class Config:
         self.env_url = utils.get_env("HUGE_URL")
         self.env_name = utils.get_env("HUGE_NAME")
 
-        # 2. Setup standard attributes
-        self.path = os.path.dirname(os.path.abspath(__file__))
+        # 2. Setup standard attributes (default to a writable user directory)
+        self.path = os.path.expanduser(f"~/Videos/{info.name}")
 
         # 3. Parse CLI Arguments
         self.args = self.parse_arguments()
@@ -41,38 +41,39 @@ class Config:
             env_urls = self.env_url.split("|")
 
         raw_urls = self.resolve("urls", "urls", env_urls)
+
+        if isinstance(raw_urls, str):
+            raw_urls = [raw_urls]
+
         self.urls = []
 
         for s in raw_urls:
-            if s != "":
-                self.urls.append(s.strip())
+            stripped = str(s).strip()
 
-        self.name = self.resolve("name", "name", "")
-        self.amount = self.resolve("amount", "amount", 1)
-        self.duration = self.resolve("duration", "duration", 35)
-        self.clip_duration = self.resolve("clip_duration", "clip_duration", 6.0)
-        self.clip_diff = self.resolve("clip_diff", "clip_diff", 3.0)
-        self.fps = self.resolve("fps", "fps", 30)
-        self.crf = self.resolve("crf", "crf", 30)
-        self.fade = self.resolve("fade", "fade", 0.03)
+            if stripped != "":
+                self.urls.append(stripped)
+
+        self.name = self.resolve("name", "name", self.env_name)
+        self.amount = int(self.resolve("amount", "amount", 1))
+        self.duration = float(self.resolve("duration", "duration", 35.0))
+        self.clip_duration = float(self.resolve("clip_duration", "clip_duration", 6.0))
+        self.clip_diff = float(self.resolve("clip_diff", "clip_diff", 3.0))
+        self.fps = int(self.resolve("fps", "fps", 30))
+        self.crf = int(self.resolve("crf", "crf", 30))
+        self.fade = float(self.resolve("fade", "fade", 0.03))
         self.gpu = self.resolve("gpu", "gpu", "cpu")
         self.format = self.resolve("format", "format", "mp4")
         self.resolution = self.resolve("resolution", "resolution", "original")
         self.aspect_ratio = self.resolve("aspect_ratio", "aspect_ratio", "original")
-        self.path = self.resolve("path", "path", self.path)
-        self.open = self.resolve("open", "open", False)
-        self.multiple = self.resolve("multiple", "multiple", False)
-        self.player = self.resolve("player", "player", "mpv")
-        self.watermark = self.resolve("watermark", "watermark", "")
-        self.audio = self.resolve("audio", "audio", "")
+        self.path = os.path.expanduser(str(self.resolve("path", "path", self.path)))
+        self.open = bool(self.resolve("open", "open", False))
+        self.multiple = bool(self.resolve("multiple", "multiple", False))
+        self.player = str(self.resolve("player", "player", "mpv"))
+        self.watermark = str(self.resolve("watermark", "watermark", ""))
+        raw_audio = str(self.resolve("audio", "audio", "")).strip()
+        self.audio = os.path.expanduser(raw_audio) if raw_audio else ""
 
-        self.combo_arg("gpu", ["cpu", "amd", "nvidia"])
-        self.combo_arg("format", ["mp4", "mkv", "mov", "ts"])
-        self.combo_arg("resolution", ["720p", "1080p", "1440p", "4k", "original"])
-
-        self.combo_arg(
-            "aspect_ratio", ["16:9", "16:10", "9:16", "4:3", "1:1", "original"]
-        )
+        self.validate()
 
         # 7. Finalize generated paths
         self.temp_dir = os.path.join(self.path, "temp")
@@ -81,12 +82,42 @@ class Config:
         run_id = str(int(time.time() * 1000))
         self.project_dir = os.path.join(self.temp_dir, f"project_{run_id}")
 
+    def validate(self) -> None:
+        self.combo_arg("gpu", ["cpu", "amd", "nvidia"])
+        self.combo_arg("format", ["mp4", "mkv", "mov", "ts"])
+        self.combo_arg("resolution", ["720p", "1080p", "1440p", "4k", "original"])
+
+        self.combo_arg(
+            "aspect_ratio", ["16:9", "16:10", "9:16", "4:3", "1:1", "original"]
+        )
+
+        if self.amount < 1:
+            raise ValueError("Amount must be at least 1.")
+
+        if self.duration <= 0:
+            raise ValueError("Duration must be greater than 0.")
+
+        if self.clip_duration <= 0:
+            raise ValueError("Clip duration must be greater than 0.")
+
+        if self.clip_diff < 0:
+            raise ValueError("Clip diff cannot be negative.")
+
+        if self.fps <= 0:
+            raise ValueError("FPS must be greater than 0.")
+
+        if self.crf < 0 or self.crf > 51:
+            raise ValueError("CRF must be between 0 and 51.")
+
+        if self.fade < 0:
+            raise ValueError("Fade cannot be negative.")
+
     def combo_arg(self, what: str, opts: list[str]) -> None:
         value = getattr(self, what)
 
         if value not in opts:
             raise ValueError(
-                f"Invalid Format option '{value}'. Allowed values are {utils.quote(opts)}."
+                f"Invalid {what} option '{value}'. Allowed values are {utils.quote(opts)}."
             )
 
     def parse_arguments(self) -> argparse.Namespace:
@@ -160,7 +191,7 @@ class Config:
             "--aspect-ratio",
             type=str,
             choices=["16:9", "16:10", "9:16", "4:3", "1:1", "original"],
-            help="Resolution for the final video.",
+            help="Aspect ratio for the final video.",
         )
 
         self.parser.add_argument(
@@ -183,7 +214,7 @@ class Config:
 
         self.parser.add_argument(
             "--duration",
-            type=int,
+            type=float,
             help="Total target duration (in seconds) of the output video.",
         )
 
@@ -272,41 +303,43 @@ class Config:
             self.urls = []
 
             for u in data["urls"]:
-                if u:
-                    self.urls.append(u)
+                stripped = str(u).strip()
+
+                if stripped:
+                    self.urls.append(stripped)
 
         if "player" in data:
-            self.path = data["player"]
+            self.player = str(data["player"])
 
         if "path" in data:
-            self.path = data["path"]
+            path_val = str(data["path"]).strip()
+
+            if path_val:
+                self.path = os.path.expanduser(path_val)
 
         if "name" in data:
-            if data["name"]:
-                self.name = data["name"]
+            self.name = str(data["name"]).strip()
 
         if "gpu" in data:
-            if data["gpu"] not in ["cpu", "amd", "nvidia"]:
-                raise ValueError(
-                    f"Invalid GPU option '{data['gpu']}'. Allowed values are 'cpu', 'amd', 'nvidia'."
-                )
+            self.gpu = str(data["gpu"])
 
-            self.gpu = data["gpu"]
+        if "format" in data:
+            self.format = str(data["format"])
 
         if "aspect_ratio" in data:
-            self.aspect_ratio = data["aspect_ratio"]
+            self.aspect_ratio = str(data["aspect_ratio"])
 
         if "resolution" in data:
-            self.resolution = data["resolution"]
+            self.resolution = str(data["resolution"])
 
         if "fps" in data:
-            self.fps = int(data["fps"])
+            self.fps = int(float(data["fps"]))
 
         if "crf" in data:
-            self.crf = int(data["crf"])
+            self.crf = int(float(data["crf"]))
 
         if "duration" in data:
-            self.duration = int(data["duration"])
+            self.duration = float(data["duration"])
 
         if "clip_duration" in data:
             self.clip_duration = float(data["clip_duration"])
@@ -318,7 +351,7 @@ class Config:
             self.fade = float(data["fade"])
 
         if "amount" in data:
-            self.amount = int(data["amount"])
+            self.amount = int(float(data["amount"]))
 
         if "open" in data:
             self.open = bool(data["open"])
@@ -330,8 +363,10 @@ class Config:
             self.watermark = str(data["watermark"])
 
         if "audio" in data:
-            self.audio = str(data["audio"])
+            audio_val = str(data["audio"]).strip()
+            self.audio = os.path.expanduser(audio_val) if audio_val else ""
 
+        self.validate()
         self.refresh_paths()
 
     def check_name(self) -> None:

@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
-cd src
-ruff format && ruff check &&
-mypy --strict --strict --strict main.py
+root="$(dirname "$(dirname "$(readlink -f "$0")")")"
+cd "$root"
+
+ruff check hugegull &&
+mypy --strict hugegull

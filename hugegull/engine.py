@@ -7,6 +7,7 @@ import json
 import shutil
 import time
 import threading
+import warnings
 import concurrent.futures
 from typing import Any
 
@@ -15,7 +16,12 @@ from hugegull.utils import utils
 from hugegull.data import data
 from hugegull import gui
 
-import webrtcvad  # type: ignore
+# webrtcvad imports pkg_resources which emits a deprecation warning on modern setuptools
+with warnings.catch_warnings():
+    warnings.filterwarnings(
+        "ignore", message="pkg_resources is deprecated", category=UserWarning
+    )
+    import webrtcvad  # type: ignore
 
 
 class Engine:
@@ -30,53 +36,62 @@ class Engine:
         self.concat_timeout = 120
         self.probe_timeout = 15
         self.min_clip_duration = 0.5
-        self.active_processes: list[subprocess.Popen[str]] = []
+        self.active_processes: list[subprocess.Popen[Any]] = []
+        self.process_lock = threading.Lock()
         self.files: list[str] = []
         self.extraction_complete = threading.Event()
 
     def kill_all_processes(self) -> None:
-        for p in self.active_processes:
+        with self.process_lock:
+            processes = list(self.active_processes)
+            self.active_processes.clear()
+
+        for p in processes:
             try:
                 p.kill()
             except Exception:
                 pass
 
-        self.active_processes.clear()
+    def stop_process(self, process: subprocess.Popen[Any]) -> None:
+        try:
+            process.terminate()
+            process.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            try:
+                process.kill()
+                process.wait(timeout=2.0)
+            except Exception:
+                pass
+        except Exception:
+            pass
 
     def run_process(
-        self, command: list[str], timeout_val: float
+        self,
+        command: list[str],
+        timeout_val: float,
+        stop_event: threading.Event | None = None,
     ) -> subprocess.CompletedProcess[str]:
         process = subprocess.Popen(
             command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
         )
 
-        self.active_processes.append(process)
+        with self.process_lock:
+            self.active_processes.append(process)
+
         end_time = time.time() + timeout_val
 
         try:
             while True:
-                if data.abort:
-                    process.terminate()
-
-                    try:
-                        process.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-
+                if data.abort or (stop_event is not None and stop_event.is_set()):
+                    self.stop_process(process)
                     return subprocess.CompletedProcess(process.args, 1, "", "Aborted")
 
                 if time.time() > end_time:
-                    process.kill()
-
-                    try:
-                        process.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        pass
-
+                    self.stop_process(process)
                     raise subprocess.TimeoutExpired(process.args, timeout_val)
 
                 try:
-                    # Check every 0.5 seconds so we can respond to data.abort quickly
+                    # Check every 0.5 seconds so we can respond to abort/stop quickly
                     out, err = process.communicate(timeout=0.5)
 
                     return subprocess.CompletedProcess(
@@ -85,8 +100,47 @@ class Engine:
                 except subprocess.TimeoutExpired:
                     continue
         finally:
-            if process in self.active_processes:
-                self.active_processes.remove(process)
+            with self.process_lock:
+                if process in self.active_processes:
+                    self.active_processes.remove(process)
+
+    def run_process_bytes(
+        self,
+        command: list[str],
+        timeout_val: float,
+        stop_event: threading.Event | None = None,
+    ) -> subprocess.CompletedProcess[bytes]:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+
+        with self.process_lock:
+            self.active_processes.append(process)
+
+        end_time = time.time() + timeout_val
+
+        try:
+            while True:
+                if data.abort or (stop_event is not None and stop_event.is_set()):
+                    self.stop_process(process)
+                    return subprocess.CompletedProcess(process.args, 1, b"", b"Aborted")
+
+                if time.time() > end_time:
+                    self.stop_process(process)
+                    raise subprocess.TimeoutExpired(process.args, timeout_val)
+
+                try:
+                    out, err = process.communicate(timeout=0.5)
+
+                    return subprocess.CompletedProcess(
+                        process.args, process.returncode, out, err
+                    )
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            with self.process_lock:
+                if process in self.active_processes:
+                    self.active_processes.remove(process)
 
     def prepare(self) -> None:
         os.makedirs(config.project_dir, exist_ok=True)
@@ -113,6 +167,7 @@ class Engine:
             "duration": 0.0,
             "width": 0,
             "height": 0,
+            "has_audio": False,
         }
 
         if os.path.isfile(url):
@@ -122,17 +177,16 @@ class Engine:
             if utils.is_site(url):
                 yt_data = self.resolve_with_ytdlp(url)
 
-                if yt_data is not None:
-                    source.update(yt_data)
+                if yt_data is None or not yt_data.get("v_data"):
+                    utils.info(f"Could not resolve stream URL for {url}, skipping.")
+                    return None
 
-                v_data = source.get("v_data")
-
-                if v_data is None:
-                    v_data = ""
-
-                info = self.get_stream_info(str(v_data))
+                source.update(yt_data)
+                v_data = str(source["v_data"])
+                info = self.get_stream_info(v_data)
                 source["width"] = info["width"]
                 source["height"] = info["height"]
+                source["has_audio"] = bool(source.get("a_url") or info["has_audio"])
 
                 if source["duration"] == 0.0:
                     source["duration"] = info["duration"]
@@ -219,51 +273,53 @@ class Engine:
         gui.update_progress("Starting")
         utils.info(f"Starting: {config.name} | {int(config.duration)}s")
         os.makedirs(config.project_dir, exist_ok=True)
-        self.prepare_sources()
 
-        if len(self.sources) == 0:
-            utils.info("No valid sources found in the pool. Stream is invalid.")
-            self.cleanup()
-            return False
+        try:
+            self.prepare_sources()
 
-        amount = config.amount or 1
-        total_needed_duration = config.duration * amount
-        buffer_duration = total_needed_duration * 1.3
-        utils.info(f"Generating clip pool for {amount} videos...")
-        self.generate_random_clips(buffer_duration, total_needed_duration)
-
-        if len(self.clips) == 0:
-            if not data.abort:
-                utils.error("Failed to generate any clips for the master pool.")
-
-            return False
-
-        all_successful = True
-        available_clips = list(self.clips.keys())
-
-        for i in range(amount):
-            if data.abort:
+            if len(self.sources) == 0:
+                utils.info("No valid sources found in the pool. Stream is invalid.")
                 return False
 
-            if amount > 1:
-                gui.update_progress(f"Video {i + 1}")
-                utils.info(f"--- Generating video {i + 1} of {amount} ---")
+            amount = config.amount or 1
+            total_needed_duration = config.duration * amount
+            buffer_duration = total_needed_duration * 1.3
+            utils.info(f"Generating clip pool for {amount} videos...")
+            self.generate_random_clips(buffer_duration, total_needed_duration)
 
-            self.prepare()
+            if len(self.clips) == 0:
+                if not data.abort:
+                    utils.error("Failed to generate any clips for the master pool.")
 
-            selected_clips = self.select_clips_for_duration(
-                config.duration, available_clips
-            )
+                return False
 
-            for clip in selected_clips:
-                if clip in available_clips:
-                    available_clips.remove(clip)
+            all_successful = True
+            available_clips = list(self.clips.keys())
 
-            if not self.concatenate_clips(selected_clips):
-                all_successful = False
+            for i in range(amount):
+                if data.abort:
+                    return False
 
-        self.cleanup()
-        return all_successful
+                if amount > 1:
+                    gui.update_progress(f"Video {i + 1}")
+                    utils.info(f"--- Generating video {i + 1} of {amount} ---")
+
+                self.prepare()
+
+                selected_clips = self.select_clips_for_duration(
+                    config.duration, available_clips
+                )
+
+                for clip in selected_clips:
+                    if clip in available_clips:
+                        available_clips.remove(clip)
+
+                if not self.concatenate_clips(selected_clips):
+                    all_successful = False
+
+            return all_successful
+        finally:
+            self.cleanup()
 
     def resolve_with_ytdlp(self, url: str) -> dict[str, Any] | None:
         cookie_args: list[Any] = [[]]
@@ -282,6 +338,9 @@ class Engine:
         errors = []
 
         for args in cookie_args:
+            if data.abort:
+                return None
+
             command = ["yt-dlp", "--no-playlist", "--no-warnings"]
             command.extend(args)
 
@@ -326,15 +385,15 @@ class Engine:
                 if metadata["duration"] is not None:
                     duration = float(metadata["duration"])
 
-            if "requested_formats" in metadata:
+            if "requested_formats" in metadata and metadata["requested_formats"]:
                 if len(metadata["requested_formats"]) >= 2:
-                    v_data = metadata["requested_formats"][0]["url"]
-                    a_url = metadata["requested_formats"][1]["url"]
+                    v_data = metadata["requested_formats"][0].get("url")
+                    a_url = metadata["requested_formats"][1].get("url")
 
                     return {"v_data": v_data, "a_url": a_url, "duration": duration}
                 else:
                     return {
-                        "v_data": metadata["requested_formats"][0]["url"],
+                        "v_data": metadata["requested_formats"][0].get("url"),
                         "a_url": None,
                         "duration": duration,
                     }
@@ -354,23 +413,22 @@ class Engine:
         sections: list[dict[str, Any]] = []
         current_sum = 0.0
         end_buffer = 2.0
+        attempts = 0
+        max_attempts = max(100, int(target_duration / self.min_clip_duration) * 10)
 
-        while current_sum < target_duration:
+        while current_sum < target_duration and attempts < max_attempts:
+            attempts += 1
             source = random.choice(self.sources)
             is_live = source["duration"] == 0.0
-            safe_duration = source["duration"] - end_buffer
             avg_cd = config.clip_duration
-            min_cd = avg_cd - config.clip_diff
+            min_cd = max(self.min_clip_duration, avg_cd - config.clip_diff)
+            max_cd = max(min_cd, avg_cd + config.clip_diff)
 
-            if min_cd < self.min_clip_duration:
-                min_cd = self.min_clip_duration
-
-            max_cd = avg_cd + config.clip_diff
-
+            # random.triangular takes (low, high, mode)
             clip_length = random.triangular(
                 min_cd,
-                avg_cd,
                 max_cd,
+                avg_cd,
             )
 
             if current_sum + clip_length > target_duration:
@@ -382,12 +440,19 @@ class Engine:
             if is_live:
                 start = 0.0
             else:
-                max_start = safe_duration - clip_length
+                usable_duration = source["duration"] - end_buffer
 
-                if max_start <= 0:
+                if usable_duration < self.min_clip_duration:
+                    usable_duration = source["duration"]
+
+                if usable_duration < self.min_clip_duration:
                     continue
 
-                start = random.uniform(0, max_start)
+                if clip_length > usable_duration:
+                    clip_length = usable_duration
+
+                max_start = usable_duration - clip_length
+                start = random.uniform(0.0, max_start) if max_start > 0 else 0.0
 
             sections.append({"start": start, "duration": clip_length, "source": source})
             current_sum += clip_length
@@ -414,16 +479,24 @@ class Engine:
         if a_url is not None:
             is_split_stream = True
 
-        if config.audio != "" or is_live:
+        has_audio = bool(source.get("has_audio", False) or is_split_stream)
+
+        if config.audio != "" or is_live or not has_audio:
             duration = base_duration
         else:
-            duration = self.find_silence_end(
-                v_data=v_data,
-                a_url=a_url,
-                start=start,
-                min_dur=base_duration,
-                max_search=5.0,
-            )
+            remaining = source["duration"] - (start + base_duration)
+            max_search = min(5.0, max(0.0, remaining))
+
+            if max_search >= 0.6:
+                duration = self.find_silence_end(
+                    v_data=v_data,
+                    a_url=a_url,
+                    start=start,
+                    min_dur=base_duration,
+                    max_search=max_search,
+                )
+            else:
+                duration = base_duration
 
         ext = config.format
         name = os.path.join(config.project_dir, f"temp_clip_{i + 1}.{ext}")
@@ -468,9 +541,36 @@ class Engine:
                 if not is_live:
                     command.extend(["-ss", str(start)])
 
-                command.extend(["-i", a_url])
+                if str(a_url).startswith("http"):
+                    command.extend(
+                        [
+                            "-rw_timeout",
+                            "8000000",
+                            "-reconnect",
+                            "1",
+                            "-reconnect_streamed",
+                            "1",
+                            "-reconnect_delay_max",
+                            "5",
+                        ]
+                    )
 
-            fade_out_start = duration - config.fade
+                command.extend(["-i", a_url])
+            elif config.audio == "" and not has_audio:
+                # Synthesize matching silent stereo audio so concat -c copy stays uniform
+                command.extend(
+                    [
+                        "-f",
+                        "lavfi",
+                        "-t",
+                        str(duration),
+                        "-i",
+                        "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    ]
+                )
+
+            fade_dur = min(config.fade, duration / 2.0)
+            fade_out_start = max(0.0, duration - fade_dur)
 
             if config.resolution == "720p":
                 baseline = 720
@@ -519,7 +619,13 @@ class Engine:
             vf_filter = f"scale={pad_w}:{pad_h}:force_original_aspect_ratio=decrease,pad={pad_w}:{pad_h}:(ow-iw)/2:(oh-ih)/2,fps={config.fps},setsar=1"
 
             if config.watermark != "":
-                safe_text = config.watermark.replace(":", "\\:").replace("'", "\\'")
+                safe_text = (
+                    config.watermark.replace("\\", "\\\\")
+                    .replace(":", "\\:")
+                    .replace("'", "\\'")
+                    .replace("%", "%%")
+                )
+
                 vf_filter = f"{vf_filter},drawtext=text='{safe_text}':fontcolor=white:fontsize=h/20:x=w-tw-20:y=h-th-20"
 
             if mode == "amd":
@@ -529,13 +635,13 @@ class Engine:
                 command.extend(["-t", str(duration), "-vf", vf_filter])
                 command.extend(["-map", "0:v:0", "-an"])
             else:
-                af_filter = f"afade=t=in:st=0:d={config.fade},afade=t=out:st={fade_out_start}:d={config.fade}"
+                command.extend(["-t", str(duration), "-vf", vf_filter])
 
-                command.extend(
-                    ["-t", str(duration), "-vf", vf_filter, "-af", af_filter]
-                )
+                if fade_dur > 0:
+                    af_filter = f"afade=t=in:st=0:d={fade_dur},afade=t=out:st={fade_out_start}:d={fade_dur}"
+                    command.extend(["-af", af_filter])
 
-                if is_split_stream:
+                if is_split_stream or not has_audio:
                     command.extend(["-map", "0:v:0", "-map", "1:a:0"])
                 else:
                     command.extend(["-map", "0:v:0", "-map", "0:a:0?"])
@@ -586,7 +692,10 @@ class Engine:
                     ]
                 )
 
-            command.extend(["-video_track_timescale", "90000", "-y", name])
+            if config.format in ("mp4", "mov"):
+                command.extend(["-video_track_timescale", "90000"])
+
+            command.extend(["-y", name])
             gui.update_progress(f"Clip {i + 1}")
 
             utils.action(
@@ -594,10 +703,15 @@ class Engine:
             )
 
             try:
-                result = self.run_process(command, self.clip_timeout)
+                result = self.run_process(
+                    command, self.clip_timeout, stop_event=self.extraction_complete
+                )
 
                 if result.returncode == 0:
                     return name, duration
+
+                if data.abort or self.extraction_complete.is_set():
+                    return None
 
                 utils.error(f"Error extracting clip {i + 1} using {mode}:")
                 utils.error(result.stderr)
@@ -638,7 +752,7 @@ class Engine:
 
         with open(list_file, "w") as f:
             for clip in selected_clips:
-                abs_clip_path = os.path.abspath(clip)
+                abs_clip_path = os.path.abspath(clip).replace("'", "'\\''")
                 f.write(f"file '{abs_clip_path}'\n")
 
         command = [
@@ -652,6 +766,10 @@ class Engine:
         ]
 
         if config.audio != "":
+            if not os.path.isfile(config.audio):
+                utils.error(f"Audio file not found: {config.audio}")
+                return False
+
             command.extend(["-stream_loop", "-1", "-i", config.audio])
 
             command.extend(
@@ -671,14 +789,10 @@ class Engine:
         else:
             command.extend(["-c", "copy"])
 
-        command.extend(
-            [
-                "-video_track_timescale",
-                "90000",
-                "-y",
-                self.file,
-            ]
-        )
+        if config.format in ("mp4", "mov"):
+            command.extend(["-video_track_timescale", "90000"])
+
+        command.extend(["-y", self.file])
 
         try:
             result = self.run_process(command, self.concat_timeout)
@@ -686,10 +800,10 @@ class Engine:
             if result.returncode != 0:
                 utils.error("Error concatenating clips:")
                 utils.error(result.stderr)
-            else:
-                self.files.append(self.file)
-                utils.info(f"Saved: {self.file}")
+                return False
 
+            self.files.append(self.file)
+            utils.info(f"Saved: {self.file}")
         except subprocess.TimeoutExpired:
             utils.error("Timeout expired while concatenating clips.")
             return False
@@ -774,7 +888,12 @@ class Engine:
             url,
         ]
 
-        info = {"duration": 0.0, "width": 0, "height": 0}
+        info: dict[str, Any] = {
+            "duration": 0.0,
+            "width": 0,
+            "height": 0,
+            "has_audio": False,
+        }
 
         try:
             result = self.run_process(command, self.probe_timeout)
@@ -787,19 +906,33 @@ class Engine:
 
         try:
             metadata = json.loads(result.stdout)
+        except Exception:
+            return info
 
-            if "format" in metadata:
-                if "duration" in metadata["format"]:
-                    info["duration"] = float(metadata["format"]["duration"])
+        if "format" in metadata and "duration" in metadata["format"]:
+            try:
+                info["duration"] = float(metadata["format"]["duration"])
+            except (TypeError, ValueError):
+                pass
 
-            if "streams" in metadata:
-                for stream in metadata["streams"]:
-                    if stream.get("codec_type") == "video":
+        if "streams" in metadata:
+            for stream in metadata["streams"]:
+                codec_type = stream.get("codec_type")
+
+                if codec_type == "video" and info["width"] == 0:
+                    try:
                         info["width"] = int(stream.get("width", 0))
                         info["height"] = int(stream.get("height", 0))
-                        break
-        except Exception:
-            pass
+                    except (TypeError, ValueError):
+                        pass
+
+                    if info["duration"] == 0.0 and "duration" in stream:
+                        try:
+                            info["duration"] = float(stream["duration"])
+                        except (TypeError, ValueError):
+                            pass
+                elif codec_type == "audio":
+                    info["has_audio"] = True
 
         return info
 
@@ -840,12 +973,8 @@ class Engine:
         ]
 
         try:
-            # We bypass self.run_process here because we need stdout as raw bytes, not text
-            process = subprocess.run(
-                command,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=self.probe_timeout,
+            process = self.run_process_bytes(
+                command, self.probe_timeout, stop_event=self.extraction_complete
             )
 
             if process.returncode != 0:
@@ -866,7 +995,7 @@ class Engine:
             # Target ~0.6 seconds of consecutive silence to clear a full breath/pause
             required_silence_frames = int(600 / frame_duration_ms)
 
-            for i in range(0, len(audio_data) - frame_size, frame_size):
+            for i in range(0, len(audio_data) - frame_size + 1, frame_size):
                 frame = audio_data[i : i + frame_size]
 
                 is_speech = vad.is_speech(frame, sample_rate)

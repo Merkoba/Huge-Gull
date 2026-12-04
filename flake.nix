@@ -1,74 +1,98 @@
-{description="Flake for Huge Gull";
+{
+  description = "Flake for Huge Gull";
 
-  inputs={
-    nixpkgs.url="github:NixOS/nixpkgs/nixos-unstable";
-    flake-utils.url="github:numtide/flake-utils";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    flake-utils.url = "github:numtide/flake-utils";
   };
 
-  outputs={self,nixpkgs,flake-utils}:
+  outputs = { self, nixpkgs, flake-utils }:
+    let
+      info = builtins.fromTOML (builtins.readFile ./hugegull/info.toml);
+    in
     flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs=nixpkgs.legacyPackages.${system};
+        pkgs = nixpkgs.legacyPackages.${system};
 
-        # Standard python3 now supports tkinter natively via pythonPackages
-        python=pkgs.python3;
-        pythonPackages=python.pkgs;
+        python = pkgs.python3;
+        pythonPackages = python.pkgs;
 
-        rubyEnv=pkgs.ruby.withPackages (ps: [
+        rubyEnv = pkgs.ruby.withPackages (ps: [
           ps.git
         ]);
 
-        app=pythonPackages.buildPythonApplication {
-          pname="hugegull";
-          version="39.0.0";
-          src=./.;
+        runtimeBins = [
+          pkgs.ffmpeg
+          pkgs.yt-dlp
+          pkgs.mpv
+        ] ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+          pkgs.libnotify
+          pkgs.xdg-utils
+        ];
+
+        app = pythonPackages.buildPythonApplication {
+          pname = info.name;
+          version = info.version;
+          src = ./.;
           pyproject = true;
 
           build-system = [
             pythonPackages.setuptools
           ];
 
-          propagatedBuildInputs=with pythonPackages; [
+          dependencies = with pythonPackages; [
             setuptools
             webrtcvad
             tkinter
-          ] ++ [
-            rubyEnv
           ];
 
-          nativeBuildInputs=[
+          nativeBuildInputs = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             pkgs.copyDesktopItems
           ];
 
-          postPatch=''
-            # Replace the dependency string specifically in requirements.txt
-            # to prevent the wheel from baking it into the final metadata.
+          postPatch = ''
+            # Replace PyPI wheel package name with nixpkgs' webrtcvad
             sed -i 's/webrtcvad-wheels/webrtcvad/g' requirements.txt
             sed -i 's/webrtcvad_wheels/webrtcvad/g' requirements.txt
           '';
 
-          postInstall=''
-            mkdir -p $out/share/icons/hicolor/256x256/apps
-            cp hugegull/icon.png $out/share/icons/hicolor/256x256/apps/hugegull.png
+          makeWrapperArgs = [
+            "--suffix"
+            "PATH"
+            ":"
+            (pkgs.lib.makeBinPath runtimeBins)
+          ];
+
+          postInstall = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+            install -Dm644 hugegull/icon.png $out/share/icons/hicolor/256x256/apps/${info.name}.png
           '';
 
-          desktopItems=[
+          desktopItems = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
             (pkgs.makeDesktopItem {
-              name="hugegull";
-              exec="hugegull --gui";
-              icon="hugegull";
-              desktopName="Huge Gull";
-              categories=["Utility"];
-              terminal=false;
+              name = info.name;
+              exec = "${info.name} --gui";
+              icon = info.name;
+              desktopName = info.full_name;
+              comment = "Grab random sections from videos and stitch them together";
+              categories = [ "AudioVideo" "Video" "Utility" ];
+              startupWMClass = info.name;
+              terminal = false;
             })
           ];
-        };
-      in {
-        packages.default=app;
-        apps.default=flake-utils.lib.mkApp {drv=app;};
 
-        devShells.default=pkgs.mkShell {
-          packages=[
+          meta = with pkgs.lib; {
+            description = "Grab random sections from video streams and local files and stitch them together";
+            license = licenses.gpl3Plus;
+            mainProgram = info.name;
+          };
+        };
+      in
+      {
+        packages.default = app;
+        apps.default = flake-utils.lib.mkApp { drv = app; };
+
+        devShells.default = pkgs.mkShell {
+          packages = [
             (python.withPackages (ps: [
               ps.setuptools
               ps.webrtcvad
@@ -77,7 +101,7 @@
             rubyEnv
             pkgs.ruff
             pkgs.mypy
-          ];
+          ] ++ runtimeBins;
         };
       }
     );
