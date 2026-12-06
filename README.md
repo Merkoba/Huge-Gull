@@ -2,6 +2,8 @@
 
 ![](seagulls.jpg)
 
+(image from one of spinningcat's books)
+
 Huge Gull grabs random sections of variable durations from videos and streams and stitches them together into highlight videos.
 
 It supports local video files, direct `.m3u8` / media URLs, YouTube links, and Twitch streams.
